@@ -189,16 +189,16 @@ __global__ void RecombineChannels(uchar const* const in_r, uchar const* const in
 }
 
 #ifdef _CONSTANT_MEMORY
-void AllocateFilterAndCopyToGpu(float const* h_filter, size_t const fsize, cudaStream_t const& stream) {
+void AllocateFilterAndCopyToGpu(float const* h_filter, size_t const fsize) {
   // TODO(e.ruiz.2024): ...
-  CUDA_HANDLE(cudaMemcpyToSymbolAsync(filter, h_filter, sizeof(float) * fsize * fsize, 0, cudaMemcpyHostToDevice, stream));
+  CUDA_HANDLE(cudaMemcpyToSymbol(filter, h_filter, sizeof(float) * fsize * fsize));
 }
 #else
-void AllocateFilterAndCopyToGpu(float const* h_filter, size_t const fsize, float** d_filter, cudaStream_t const& stream) {
+void AllocateFilterAndCopyToGpu(float const* h_filter, size_t const fsize, float** d_filter) {
   // TODO(e.ruiz.2024): ...
   size_t size = sizeof(float) * fsize * fsize;
-  CUDA_HANDLE(cudaMallocAsync(d_filter, size, stream));
-  CUDA_HANDLE(cudaMemcpyAsync(*d_filter, h_filter, size, cudaMemcpyHostToDevice, stream));
+  CUDA_HANDLE(cudaMalloc(d_filter, size));
+  CUDA_HANDLE(cudaMemcpy(*d_filter, h_filter, size, cudaMemcpyHostToDevice));
 }
 #endif
 
@@ -323,61 +323,52 @@ void box_filter(uchar4* const dev_in, uchar4* const dev_out, size_t const rows, 
   uchar* dev_g = nullptr;
   uchar* dev_b = nullptr;
 
-  cudaStream_t const stream_r{};
-  cudaStream_t const stream_g{};
-  cudaStream_t const stream_b{};
-
-  CUDA_HANDLE(cudaMallocAsync(&dev_r, sizeof(uchar) * rows * cols, stream_r));
-  CUDA_HANDLE(cudaMallocAsync(&dev_g, sizeof(uchar) * rows * cols, stream_g));
-  CUDA_HANDLE(cudaMallocAsync(&dev_b, sizeof(uchar) * rows * cols, stream_b));
+  CUDA_HANDLE(cudaMalloc(&dev_r, sizeof(uchar) * rows * cols));
+  CUDA_HANDLE(cudaMalloc(&dev_g, sizeof(uchar) * rows * cols));
+  CUDA_HANDLE(cudaMalloc(&dev_b, sizeof(uchar) * rows * cols));
 
   // Crear el filtro en CPU y subirlo a GPU
   float* h_filter = nullptr;
   int fsize       = 0;
   create_filter(&h_filter, &fsize, id_filter);
 #ifdef _CONSTANT_MEMORY
-  AllocateFilterAndCopyToGpu(h_filter, fsize, stream_r);
+  AllocateFilterAndCopyToGpu(h_filter, fsize);
 #else
   float* d_filter = nullptr;
-  AllocateFilterAndCopyToGpu(h_filter, fsize, &d_filter, stream_r);
+  AllocateFilterAndCopyToGpu(h_filter, fsize, &d_filter);
 #endif
 
   // En _CANNY_EDGE el metodo tendra que ejecutar todos los pasos llamando a diferentes kernels y creando los filtros en CPU (create_filter) y subiendolos a GPU
   // correspondientes (AllocateFilterAndCopyToGPU)
 
   // En el caso de Box Filter (un único filtro) el metodo realiza la convolucion siguiendo los siguientes pasos
-  CUDA_HANDLE(cudaStreamSynchronize(stream_g));
-  CUDA_HANDLE(cudaStreamSynchronize(stream_b));
 
   // TODO(e.ruiz.2024): Calcular tamaños de bloque
   dim3 const block(kTileWidth, kTileHeight);
   dim3 const grid((cols - 1) / block.x + 1, (rows - 1) / block.y + 1);
 
   // TODO(e.ruiz.2024): Lanzar kernel para separar imagenes RGBA en diferentes colores
-  SeparateChannels<<<grid, block, 0, stream_r>>>(dev_in, rows, cols, dev_r, dev_g, dev_b);
+  SeparateChannels<<<grid, block>>>(dev_in, rows, cols, dev_r, dev_g, dev_b);
 
   // TODO(e.ruiz.2024): Ejecutar kernels para convoluciones teniendo uno por canal
 #ifdef _CONSTANT_MEMORY
-  Convolution<<<grid, block, 0, stream_r>>>(dev_r, dev_rf, rows, cols, fsize);
-  Convolution<<<grid, block, 0, stream_g>>>(dev_g, dev_gf, rows, cols, fsize);
-  Convolution<<<grid, block, 0, stream_b>>>(dev_b, dev_bf, rows, cols, fsize);
+  Convolution<<<grid, block>>>(dev_r, dev_rf, rows, cols, fsize);
+  Convolution<<<grid, block>>>(dev_g, dev_gf, rows, cols, fsize);
+  Convolution<<<grid, block>>>(dev_b, dev_bf, rows, cols, fsize);
 #else
-  Convolution<<<grid, block, 0, stream_r>>>(dev_r, dev_rf, rows, cols, d_filter, fsize);
-  Convolution<<<grid, block, 0, stream_g>>>(dev_g, dev_gf, rows, cols, d_filter, fsize);
-  Convolution<<<grid, block, 0, stream_b>>>(dev_b, dev_bf, rows, cols, d_filter, fsize);
+  Convolution<<<grid, block>>>(dev_r, dev_rf, rows, cols, d_filter, fsize);
+  Convolution<<<grid, block>>>(dev_g, dev_gf, rows, cols, d_filter, fsize);
+  Convolution<<<grid, block>>>(dev_b, dev_bf, rows, cols, d_filter, fsize);
 #endif
 
-  CUDA_HANDLE(cudaStreamSynchronize(stream_g));
-  CUDA_HANDLE(cudaStreamSynchronize(stream_b));
-
   // Recombining the results.
-  RecombineChannels<<<grid, block, 0, stream_r>>>(dev_rf, dev_gf, dev_bf, dev_out, rows, cols);
-  CUDA_HANDLE(cudaStreamSynchronize(stream_r));
+  RecombineChannels<<<grid, block>>>(dev_rf, dev_gf, dev_bf, dev_out, rows, cols);
+  CUDA_HANDLE(cudaDeviceSynchronize());
   CUDA_HANDLE(cudaGetLastError());
 
   // Free all the memory that we allocated
   // TODO(e.ruiz.2024): make sure you free any arrays that you allocated
-  CUDA_HANDLE(cudaFreeAsync(dev_r, stream_r));
-  CUDA_HANDLE(cudaFreeAsync(dev_g, stream_g));
-  CUDA_HANDLE(cudaFreeAsync(dev_b, stream_b));
+  CUDA_HANDLE(cudaFree(dev_r));
+  CUDA_HANDLE(cudaFree(dev_g));
+  CUDA_HANDLE(cudaFree(dev_b));
 }
