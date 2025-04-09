@@ -1,0 +1,9 @@
+# Clangd
+.cache/
+
+# CMake
+build/
+
+# Images
+assets/
+out/

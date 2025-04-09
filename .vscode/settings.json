@@ -1,0 +1,9 @@
+{
+  "cmake.debugConfig": {
+    // "args": ["${workspaceFolder}/assets/exr/memorial_raw_large.exr", "${workspaceFolder}/out/memorial_raw_large.png"]
+    // "args": ["${workspaceFolder}/assets/jpg/Mars_Rover.jpg", "0", "${workspaceFolder}/out/boxfilter/Mars_Rover_blur9.png"]
+    "args": ["${workspaceFolder}/assets/jpg/Mars_Rover.jpg", "1", "${workspaceFolder}/out/boxfilter/Mars_Rover_laplace5.png"]
+    // "args": ["${workspaceFolder}/assets/jpg/Mars_Rover.jpg", "2", "${workspaceFolder}/out/boxfilter/Mars_Rover_sobel_hor.png"]
+    // "args": ["${workspaceFolder}/assets/jpg/Mars_Rover.jpg", "3", "${workspaceFolder}/out/boxfilter/Mars_Rover_sobel_ver.png"]
+  }
+}
