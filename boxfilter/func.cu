@@ -41,6 +41,8 @@ enum FilterId : int8_t {
   kLaplace  = 1,
   kSobelHor = 2,
   kSobelVer = 3,
+  kSharpen  = 4,
+  kBoxBlur  = 5,
 };
 
 // Defines a utilizar en caso de realizar esa funcionalidad (con ifdef y ifndef)
@@ -340,7 +342,7 @@ void create_filter(float** h_filter, int* fsize, int id_filter) {
       // TODO(e.ruiz.2024): crear los filtros segun necesidad. filter debe contener el filtro al finalizar esta función
       // NOTA: cuidado al establecer el tamaño del filtro a utilizar
 
-    case kSobelHor:  // Filtro sobel 3x3
+    case kSobelHor:  // Filtro sobel 3x3 (bordes)
     {
       // NOLINTBEGIN(*-magic-numbers)
       (*h_filter)[0] = -1;
@@ -359,7 +361,7 @@ void create_filter(float** h_filter, int* fsize, int id_filter) {
       // NOLINTEND(*-magic-numbers)
     } break;
 
-    case kSobelVer:  // Filtro sobel 3x3
+    case kSobelVer:  // Filtro sobel 3x3 (bordes)
     {
       // NOLINTBEGIN(*-magic-numbers)
       (*h_filter)[0] = -1;
@@ -373,6 +375,44 @@ void create_filter(float** h_filter, int* fsize, int id_filter) {
       (*h_filter)[6] = 1;
       (*h_filter)[7] = 2;
       (*h_filter)[8] = 1;
+
+      *fsize = 3;
+      // NOLINTEND(*-magic-numbers)
+    } break;
+
+    case kSharpen:  // Filtro de paso alto 3x3 (nitidez)
+    {
+      // NOLINTBEGIN(*-magic-numbers)
+      (*h_filter)[0] = -1;
+      (*h_filter)[1] = -1;
+      (*h_filter)[2] = -1;
+
+      (*h_filter)[3] = -1;
+      (*h_filter)[4] = 9;
+      (*h_filter)[5] = -1;
+
+      (*h_filter)[6] = -1;
+      (*h_filter)[7] = -1;
+      (*h_filter)[8] = -1;
+
+      *fsize = 3;
+      // NOLINTEND(*-magic-numbers)
+    } break;
+
+    case kBoxBlur:  // Desenfoque de caja 3x3 (suavizado)
+    {
+      // NOLINTBEGIN(*-magic-numbers)
+      (*h_filter)[0] = 0.111F;
+      (*h_filter)[1] = 0.111F;
+      (*h_filter)[2] = 0.111F;
+
+      (*h_filter)[3] = 0.111F;
+      (*h_filter)[4] = 0.111F;
+      (*h_filter)[5] = 0.111F;
+
+      (*h_filter)[6] = 0.111F;
+      (*h_filter)[7] = 0.111F;
+      (*h_filter)[8] = 0.111F;
 
       *fsize = 3;
       // NOLINTEND(*-magic-numbers)
