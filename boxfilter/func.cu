@@ -4,14 +4,15 @@
 // code we're supplying you. Here is an example of the unsafe way to allocate
 // memory on the GPU:
 //
-// cudaMalloc(&d_red, sizeof(unsigned char) * numRows * numCols);
+// cudaMalloc(&dev_r, sizeof(uchar) * rows * cols);
 //
 // Here is an example of the safe way to do the same thing:
 //
-// CUDA_HANDLE(cudaMalloc(&d_red, sizeof(unsigned char) * numRows * numCols));
+// CUDA_HANDLE(cudaMalloc(&dev_r, sizeof(uchar) * rows * cols));
 //****************************************************************************
 
 #include <cuda.h>
+#include <cuda_profiler_api.h>
 #include <cuda_runtime.h>
 #include <cuda_runtime_api.h>
 #include <iostream>
@@ -43,9 +44,9 @@ enum FilterId : int8_t {
 };
 
 // Defines a utilizar en caso de realizar esa funcionalidad (con ifdef y ifndef)
-// #define _CONSTANT_MEMORY  // NOLINT(bugprone-reserved-identifier, readability-identifier-naming)
+#define _CONSTANT_MEMORY  // NOLINT(bugprone-reserved-identifier, readability-identifier-naming)
 // #define _SHARED_MEMORY    // NOLINT(bugprone-reserved-identifier, readability-identifier-naming)
-// #define _CANNY_EDGE       // NOLINT(bugprone-reserved-identifier, readability-identifier-naming)
+// #define _CANNY_EDGE  // NOLINT(bugprone-reserved-identifier, readability-identifier-naming)
 
 // Texture wrap strategy
 #define TEXTURE_WRAP kMirroredRepeat
@@ -68,11 +69,11 @@ template <typename T> constexpr __device__ T Get(T const* const array, ulong2 co
 template <typename T> constexpr __device__ void Set(T* const array, ulong2 const size, ulong2 const idx, T const val) { array[idx.x + idx.y * size.x] = val; }
 
 /// Safely read a value from an array using the mirror wrap strategy
-template <TextureWrap W, typename T> constexpr __device__ T GetSafe(T const* const array, ulong2 const size, long2 idx) {
+template <typename T> constexpr __device__ T GetSafe(T const* const array, ulong2 const size, long2 idx) {
   long2 const lsize = make_long2(static_cast<long>(size.x), static_cast<long>(size.y));  // NOLINT(google-runtime-int)
   long2 const size2 = make_long2(lsize.x * 2, lsize.y * 2);
 
-  switch (W) {
+  switch (TEXTURE_WRAP) {
     case kClampToEdge:
       idx.x = Clamp(idx.x, 0L, lsize.x - 1);
       idx.y = Clamp(idx.y, 0L, lsize.y - 1);
@@ -113,13 +114,17 @@ template <TextureWrap W, typename T> constexpr __device__ T GetSafe(T const* con
 }
 
 #ifdef _CONSTANT_MEMORY
-__constant__ float filter[kFilterSize * kFilterSize];  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables, readability-identifier-naming)
-
-__global__ void Convolution(uchar const* const input, uchar* const output, ulong const rows, ulong const cols, ulong const fcols) {
-#else
-__global__ void Convolution(uchar const* const input, uchar* const output, ulong const rows, ulong const cols, float const* const filter, ulong const fcols) {
+__constant__ float kFilter[kFilterSize * kFilterSize];  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables, readability-identifier-naming)
 #endif
+
+__global__ void Convolution(uchar const* const input, uchar* const output, ulong const rows, ulong const cols, float const* const filter, ulong const fcols) {
   // TODO(e.ruiz.2024): ...
+#ifdef _SHARED_MEMORY
+  extern __shared__ uchar shared[];  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+
+  ulong2 const ssize = make_ulong2(blockDim.x + fcols - 1UL, blockDim.y + fcols - 1UL);
+#endif
+
   ulong2 const size = make_ulong2(cols, rows);
   ulong2 const fsiz = make_ulong2(fcols, fcols);
 
@@ -131,16 +136,60 @@ __global__ void Convolution(uchar const* const input, uchar* const output, ulong
   ulong2 const gidx = make_ulong2(tidx.x + bidx.x * bdim.x, tidx.y + bidx.y * bdim.y);
   if (gidx.x >= size.x || gidx.y >= size.y) return;
 
+  long const off = static_cast<long>(fcols - 1UL) >> 1;  // NOLINT(google-runtime-int)
   float value    = 0.0F;
-  long const off = static_cast<long>(fcols - 1) >> 1;                                                            // NOLINT(google-runtime-int)
+
+#ifdef _SHARED_MEMORY
+  bool const top    = tidx.y == 0;
+  bool const bottom = tidx.y == bdim.y - 1 || gidx.y == size.y - 1;
+  bool const left   = tidx.x == 0;
+  bool const right  = tidx.x == bdim.x - 1 || gidx.x == size.x - 1;
+
+  // Load image block into shared memory
+  for (long i = 0; i < static_cast<long>(fcols); ++i) {    // NOLINT(google-runtime-int)
+    for (long j = 0; j < static_cast<long>(fcols); ++j) {  // NOLINT(google-runtime-int)
+      if (i < off && j == off && !top) continue;
+      if (i > off && j == off && !bottom) continue;
+
+      if (i == off && j < off && !left) continue;
+      if (i == off && j > off && !right) continue;
+
+      if (i < off && j < off && (!top || !left)) continue;
+      if (i > off && j < off && (!bottom || !left)) continue;
+      if (i < off && j > off && (!top || !right)) continue;
+      if (i > off && j > off && (!bottom || !right)) continue;
+
+      long2 const iidx  = make_long2(static_cast<long>(gidx.x) + j - off, static_cast<long>(gidx.y) + i - off);  // NOLINT(google-runtime-int)
+      ulong2 const sidx = make_ulong2(tidx.x + j, tidx.y + i);
+
+      Set(shared, ssize, sidx, GetSafe(input, size, iidx));
+    }
+  }
+  __syncthreads();
+
+  for (ulong i = 0; i < fcols; ++i) {
+    for (ulong j = 0; j < fcols; ++j) {
+      ulong2 const iidx = make_ulong2(tidx.x + j, tidx.y + i);
+      ulong2 const fidx = make_ulong2(j, i);
+
+      value += static_cast<float>(Get(shared, ssize, iidx)) * Get(filter, fsiz, fidx);
+    }
+  }
+#else
   for (long i = 0; i < static_cast<long>(fcols); ++i) {                                                          // NOLINT(google-runtime-int)
     for (long j = 0; j < static_cast<long>(fcols); ++j) {                                                        // NOLINT(google-runtime-int)
       long2 const iidx  = make_long2(static_cast<long>(gidx.x) + j - off, static_cast<long>(gidx.y) + i - off);  // NOLINT(google-runtime-int)
       ulong2 const fidx = make_ulong2(j, i);
 
-      value += static_cast<float>(GetSafe<TEXTURE_WRAP>(input, size, iidx)) * Get(filter, fsiz, fidx);
+#ifdef _CONSTANT_MEMORY
+      value += static_cast<float>(GetSafe(input, size, iidx)) * Get(kFilter, fsiz, fidx);
+#else
+      value += static_cast<float>(GetSafe(input, size, iidx)) * Get(filter, fsiz, fidx);
+#endif
     }
   }
+#endif
+
   value = Clamp<float>(value, kPixelMin, kPixelMax);
   Set(output, size, gidx, static_cast<uchar>(value));
 }
@@ -188,19 +237,37 @@ __global__ void RecombineChannels(uchar const* const in_r, uchar const* const in
   Set(out_rgba, size, gidx, output);
 }
 
-#ifdef _CONSTANT_MEMORY
-void AllocateFilterAndCopyToGpu(float const* h_filter, size_t const fsize) {
-  // TODO(e.ruiz.2024): ...
-  CUDA_HANDLE(cudaMemcpyToSymbol(filter, h_filter, sizeof(float) * fsize * fsize));
+/// This kernel takes in three color channels and combines them into a single grayscale channel.
+__global__ void Grayscale(uchar const* const in_r, uchar const* const in_g, uchar const* const in_b, uchar* const out, ulong rows, ulong cols) {
+  ulong2 const size = make_ulong2(cols, rows);
+
+  ulong2 const tidx = make_ulong2(threadIdx.x, threadIdx.y);
+  ulong2 const bdim = make_ulong2(blockDim.x, blockDim.y);
+  ulong2 const bidx = make_ulong2(blockIdx.x, blockIdx.y);
+  // ulong2 const gdim = make_ulong2(gridDim.x, gridDim.y);
+
+  ulong2 const gidx = make_ulong2(tidx.x + bidx.x * bdim.x, tidx.y + bidx.y * bdim.y);
+  if (gidx.x >= cols || gidx.y >= rows) return;
+
+  // Alpha should be 255 for no transparency
+  float const red   = static_cast<float>(Get(in_r, size, gidx)) * 0.2126F;
+  float const green = static_cast<float>(Get(in_g, size, gidx)) * 0.7152F;
+  float const blue  = static_cast<float>(Get(in_b, size, gidx)) * 0.0722F;
+  uchar const lum   = static_cast<uchar>(Clamp<float>(red + green + blue, kPixelMin, kPixelMax));
+
+  Set(out, size, gidx, lum);
 }
-#else
+
 void AllocateFilterAndCopyToGpu(float const* h_filter, size_t const fsize, float** d_filter) {
   // TODO(e.ruiz.2024): ...
+#ifdef _CONSTANT_MEMORY
+  CUDA_HANDLE(cudaMemcpyToSymbol(kFilter, h_filter, sizeof(float) * fsize * fsize));
+#else
   size_t size = sizeof(float) * fsize * fsize;
   CUDA_HANDLE(cudaMalloc(d_filter, size));
   CUDA_HANDLE(cudaMemcpy(*d_filter, h_filter, size, cudaMemcpyHostToDevice));
-}
 #endif
+}
 
 void create_filter(float** h_filter, int* fsize, int id_filter) {
   int const kernel_width = kFilterSize;  // OJO CON EL TAMAÑO DEL FILTRO//
@@ -318,6 +385,8 @@ void create_filter(float** h_filter, int* fsize, int id_filter) {
 }
 
 void box_filter(uchar4* const dev_in, uchar4* const dev_out, size_t const rows, size_t const cols, uchar* dev_rf, uchar* dev_gf, uchar* dev_bf, int id_filter) {
+  cudaProfilerStart();
+
   // Crea d_red, d_green y d_blue en GPU. Son variables LOCALES con una vez basta
   uchar* dev_r = nullptr;
   uchar* dev_g = nullptr;
@@ -327,48 +396,70 @@ void box_filter(uchar4* const dev_in, uchar4* const dev_out, size_t const rows, 
   CUDA_HANDLE(cudaMalloc(&dev_g, sizeof(uchar) * rows * cols));
   CUDA_HANDLE(cudaMalloc(&dev_b, sizeof(uchar) * rows * cols));
 
-  // Crear el filtro en CPU y subirlo a GPU
+  // Almacena los filtros de convolución en h_filter
   float* h_filter = nullptr;
-  int fsize       = 0;
-  create_filter(&h_filter, &fsize, id_filter);
-#ifdef _CONSTANT_MEMORY
-  AllocateFilterAndCopyToGpu(h_filter, fsize);
-#else
   float* d_filter = nullptr;
-  AllocateFilterAndCopyToGpu(h_filter, fsize, &d_filter);
+  int fsize       = 0;
+
+#ifdef _CANNY_EDGE
+  uchar* dev_a = nullptr;
+  CUDA_HANDLE(cudaMalloc(&dev_a, sizeof(uchar) * rows * cols));
 #endif
-
-  // En _CANNY_EDGE el metodo tendra que ejecutar todos los pasos llamando a diferentes kernels y creando los filtros en CPU (create_filter) y subiendolos a GPU
-  // correspondientes (AllocateFilterAndCopyToGPU)
-
-  // En el caso de Box Filter (un único filtro) el metodo realiza la convolucion siguiendo los siguientes pasos
 
   // TODO(e.ruiz.2024): Calcular tamaños de bloque
   dim3 const block(kTileWidth, kTileHeight);
   dim3 const grid((cols - 1) / block.x + 1, (rows - 1) / block.y + 1);
+#ifdef _SHARED_MEMORY
+  size_t const shared = sizeof(uchar) * (block.x + fsize - 1) * (block.y + fsize - 1);
+#else
+  size_t const shared = 0;
+#endif
 
   // TODO(e.ruiz.2024): Lanzar kernel para separar imagenes RGBA en diferentes colores
   SeparateChannels<<<grid, block>>>(dev_in, rows, cols, dev_r, dev_g, dev_b);
 
-  // TODO(e.ruiz.2024): Ejecutar kernels para convoluciones teniendo uno por canal
-#ifdef _CONSTANT_MEMORY
-  Convolution<<<grid, block>>>(dev_r, dev_rf, rows, cols, fsize);
-  Convolution<<<grid, block>>>(dev_g, dev_gf, rows, cols, fsize);
-  Convolution<<<grid, block>>>(dev_b, dev_bf, rows, cols, fsize);
+#ifdef _CANNY_EDGE
+  Grayscale<<<grid, block>>>(dev_r, dev_g, dev_b, dev_a, rows, cols);
+
+  // Crear el filtro en CPU y subirlo a GPU
+  create_filter(&h_filter, &fsize, kSobelHor);
+  AllocateFilterAndCopyToGpu(h_filter, fsize, &d_filter);
+
+  Convolution<<<grid, block, shared>>>(dev_r, dev_rf, rows, cols, d_filter, fsize);
+
+  // Recombining the results.
+  RecombineChannels<<<grid, block>>>(dev_a, dev_a, dev_a, dev_out, rows, cols);
+  CUDA_HANDLE(cudaDeviceSynchronize());
+  CUDA_HANDLE(cudaGetLastError());
 #else
-  Convolution<<<grid, block>>>(dev_r, dev_rf, rows, cols, d_filter, fsize);
-  Convolution<<<grid, block>>>(dev_g, dev_gf, rows, cols, d_filter, fsize);
-  Convolution<<<grid, block>>>(dev_b, dev_bf, rows, cols, d_filter, fsize);
-#endif
+  // Crear el filtro en CPU y subirlo a GPU
+  create_filter(&h_filter, &fsize, id_filter);
+  AllocateFilterAndCopyToGpu(h_filter, fsize, &d_filter);
+
+  // TODO(e.ruiz.2024): Ejecutar kernels para convoluciones teniendo uno por canal
+  Convolution<<<grid, block, shared>>>(dev_r, dev_rf, rows, cols, d_filter, fsize);
+  Convolution<<<grid, block, shared>>>(dev_g, dev_gf, rows, cols, d_filter, fsize);
+  Convolution<<<grid, block, shared>>>(dev_b, dev_bf, rows, cols, d_filter, fsize);
 
   // Recombining the results.
   RecombineChannels<<<grid, block>>>(dev_rf, dev_gf, dev_bf, dev_out, rows, cols);
   CUDA_HANDLE(cudaDeviceSynchronize());
   CUDA_HANDLE(cudaGetLastError());
 
+#ifndef _CONSTANT_MEMORY
+  CUDA_HANDLE(cudaFree(d_filter));
+#endif
+  delete[] h_filter;  // NOLINT(cppcoreguidelines-owning-memory)
+#endif
+
   // Free all the memory that we allocated
   // TODO(e.ruiz.2024): make sure you free any arrays that you allocated
   CUDA_HANDLE(cudaFree(dev_r));
   CUDA_HANDLE(cudaFree(dev_g));
   CUDA_HANDLE(cudaFree(dev_b));
+#ifdef _CANNY_EDGE
+  CUDA_HANDLE(cudaFree(dev_a));
+#endif
+
+  cudaProfilerStop();
 }
