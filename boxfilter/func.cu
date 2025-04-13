@@ -44,6 +44,8 @@ enum FilterId : int8_t {
   kSobelVer = 3,
   kSharpen  = 4,
   kBoxBlur  = 5,
+  kEdgeHor  = 6,
+  kEdgeVer  = 7,
 };
 enum ReductionType : int8_t { kSum = 0, kMin = 1, kMax = 2 };
 
@@ -59,15 +61,14 @@ enum ReductionType : int8_t { kSum = 0, kMin = 1, kMax = 2 };
 constexpr int kTileWidth  = 16;
 constexpr int kTileHeight = 16;
 constexpr int kBlockSize  = kTileWidth * kTileHeight;
+// Variable global que debe ser tratadas como si fueran constantes si no es _CANNY_EDGE
 #ifdef _CANNY_EDGE
 constexpr int kFilterSize = 5;
-
-constexpr float kCannyEdgeLow  = 0.05;
-constexpr float kCannyEdgeHigh = 0.09;
 #else
-// Variable global que debe ser tratadas como si fueran constantes si no es _CANNY_EDGE
 constexpr int kFilterSize = 9;
 #endif
+constexpr float kCannyEdgeLow  = 0.05;
+constexpr float kCannyEdgeHigh = 0.09;
 
 // Device constants
 template <typename T> __device__ T kPixelMin;  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables, readability-identifier-naming)
@@ -298,7 +299,7 @@ __global__ void Grayscale(uchar const* const in_r, uchar const* const in_g, ucha
 }
 
 /// This kernel takes in three color channels and combines them into a single grayscale channel.
-__global__ void VectorToPolar(float const* const in_h, float const* const in_v, float* const out_m, float* const out_a, ulong rows, ulong cols) {
+__global__ void VectorToPolar(float* const channel_h, float* const channel_v, ulong rows, ulong cols) {
   ulong2 const size = make_ulong2(cols, rows);
 
   ulong2 const tidx = make_ulong2(threadIdx.x, threadIdx.y);
@@ -310,13 +311,13 @@ __global__ void VectorToPolar(float const* const in_h, float const* const in_v, 
   if (gidx.x >= cols || gidx.y >= rows) return;
 
   // Alpha should be 255 for no transparency
-  float const hor = Get(in_h, size, gidx);
-  float const ver = Get(in_v, size, gidx);
+  float const hor = Get(channel_h, size, gidx);
+  float const ver = Get(channel_v, size, gidx);
   float const mod = sqrt(hor * hor + ver * ver);
   float const ang = atan2(ver, hor);
 
-  Set(out_m, size, gidx, mod);
-  Set(out_a, size, gidx, ang);
+  Set(channel_h, size, gidx, mod);
+  Set(channel_v, size, gidx, ang);
 }
 
 /// Perform non-maximum surpression to thin out the edges
@@ -397,7 +398,7 @@ __global__ void NonMaximumSuppression(float const* const in_m, float const* cons
 }
 
 /// Perform non-maximum surpression to thin out the edges
-__global__ void DoubleThreshold(float const* const input, float* const output, ulong const rows, ulong const cols, float const mint, float const maxt) {
+__global__ void DoubleThreshold(float* const channel, ulong const rows, ulong const cols, float const mint, float const maxt) {
   // TODO(e.ruiz.2024): ...
   ulong2 const size = make_ulong2(cols, rows);
 
@@ -409,13 +410,13 @@ __global__ void DoubleThreshold(float const* const input, float* const output, u
   ulong2 const gidx = make_ulong2(tidx.x + bidx.x * bdim.x, tidx.y + bidx.y * bdim.y);
   if (gidx.x >= size.x || gidx.y >= size.y) return;
 
-  float const value = Get(input, size, gidx);
+  float const value = Get(channel, size, gidx);
 
   float next = kPixelMin<float>;
   if (value >= mint) next = kPixelWeak<float>;
   if (value >= maxt) next = kPixelMax<float>;
 
-  Set(output, size, gidx, next);
+  Set(channel, size, gidx, next);
 }
 
 // -------------------- Reduction --------------------
@@ -430,7 +431,7 @@ template <ReductionType RT, typename T> __device__ float Reduce(T* const lhs, T 
   }
 }
 
-#ifndef _SHARED_MEMORY
+#ifdef _SHARED_MEMORY
 template <ReductionType RT, typename T> __global__ void Reduce(T const* const input, size_t const size, T* const output) {
   extern __shared__ T rdata[];  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
 
@@ -519,9 +520,9 @@ template <ReductionType RT, typename T> void Reduce(T const* const dinput, size_
 // -------------------- Reduction --------------------
 
 /// Transform weak pixels into strong ones if they are connected to at least one strong pixel
-__global__ void HysteresisEdgeFollowing(float const* const input, float* const output, ulong const rows, ulong const cols, bool* const updated) {
-  // TODO(e.ruiz.2024): ...
+__global__ void HysteresisEdgeFollowing(float* const channel, ulong const rows, ulong const cols, bool* const gmod) {  // NOLINT(*-cognitive-complexity)
 #ifdef _SHARED_MEMORY
+  // TODO(e.ruiz.2024): ...
   extern __shared__ float shyst[];  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
 
   ulong2 const ssize = make_ulong2(blockDim.x + 2UL, blockDim.y + 2UL);
@@ -532,13 +533,16 @@ __global__ void HysteresisEdgeFollowing(float const* const input, float* const o
   ulong2 const tidx = make_ulong2(threadIdx.x, threadIdx.y);
   ulong2 const bdim = make_ulong2(blockDim.x, blockDim.y);
   ulong2 const bidx = make_ulong2(blockIdx.x, blockIdx.y);
-  // ulong2 const gdim = make_ulong2(gridDim.x  , gridDim.y  );
+  // ulong2 const gdim = make_ulong2(gridDim.x, gridDim.y);
 
   ulong2 const gidx = make_ulong2(tidx.x + bidx.x * bdim.x, tidx.y + bidx.y * bdim.y);
 
-  long const off     = 1L;  // NOLINT(google-runtime-int)
+  long const off = 1L;  // NOLINT(google-runtime-int)
+
   float const strong = (kPixelMax<float> + kPixelWeak<float>)*0.5F;
   float const weak   = (kPixelMin<float> + kPixelWeak<float>)*0.5F;
+
+  __shared__ bool rmod;
 
 #ifdef _SHARED_MEMORY
   // Load image block into shared memory
@@ -547,64 +551,84 @@ __global__ void HysteresisEdgeFollowing(float const* const input, float* const o
       long2 const iidx  = make_long2(static_cast<long>(bidx.x * bdim.x + j) - off, static_cast<long>(bidx.y * bdim.y + i) - off);  // NOLINT(google-runtime-int)
       ulong2 const sidx = make_ulong2(j, i);
 
-      Set(shyst, ssize, sidx, GetSafe(input, size, iidx));
+      Set(shyst, ssize, sidx, GetSafe(channel, size, iidx));
     }
   }
   __syncthreads();
 
   if (gidx.x >= size.x || gidx.y >= size.y) return;
+  float value = 0.0F;
 
-  float value = Get(shyst, ssize, make_ulong2(tidx.x + off, tidx.y + off));
-  if (value > strong || value < weak) {
-    Set(output, size, gidx, value);
-    return;
-  }
+  if (tidx.x == 0 && tidx.y == 0) rmod = true;
+  __syncthreads();
 
-  for (ulong i = 0; i < 3; ++i) {
-    for (ulong j = 0; j < 3; ++j) {
-      if (i == 1 && j == 1) continue;
+  while (rmod) {
+    if (tidx.x == 0 && tidx.y == 0) rmod = false;
+    __syncthreads();
 
-      float const other = Get(shyst, ssize, make_ulong2(tidx.x + j, tidx.y + i));
-      if (other < strong) continue;
+    value = Get(shyst, ssize, make_ulong2(tidx.x + off, tidx.y + off));
+    if (weak < value && value < strong) {
+      for (ulong i = 0; i < 3; ++i) {
+        for (ulong j = 0; j < 3; ++j) {
+          if (i == 1 && j == 1) continue;
 
-      value    = kPixelMax<float>;
-      *updated = true;
+          float const other = Get(shyst, ssize, make_ulong2(tidx.x + j, tidx.y + i));
+          if (other < strong) continue;
+
+          value = kPixelMax<float>;
+          Set(shyst, ssize, make_ulong2(tidx.x + off, tidx.y + off), value);
+          rmod = true;
+        }
+      }
     }
+    __syncthreads();
+
+    if (tidx.x == 0 && tidx.y == 0 && rmod) *gmod = true;
   }
 #else
   if (gidx.x >= size.x || gidx.y >= size.y) return;
+  float value = 0.0F;
 
-  float value = Get(input, size, gidx);
-  if (value > strong || value < weak) {
-    Set(output, size, gidx, value);
-    return;
-  }
+  if (tidx.x == 0 && tidx.y == 0) rmod = true;
+  __syncthreads();
 
-  for (ulong i = 0; i < 3; ++i) {
-    for (ulong j = 0; j < 3; ++j) {
-      if (i == 1 && j == 1) continue;
+  while (rmod) {
+    if (tidx.x == 0 && tidx.y == 0) rmod = false;
+    __syncthreads();
 
-      float const other = GetSafe(input, size, make_long2(static_cast<long>(gidx.x + j) - off, static_cast<long>(gidx.y + i) - off));
-      if (other < strong) continue;
+    value = Get(channel, size, gidx);
+    if (weak < value && value < strong) {
+      for (ulong i = 0; i < 3; ++i) {
+        for (ulong j = 0; j < 3; ++j) {
+          if (i == 1 && j == 1) continue;
 
-      value    = kPixelMax<float>;
-      *updated = true;
+          float const other = GetSafe(channel, size, make_long2(static_cast<long>(gidx.x + j) - off, static_cast<long>(gidx.y + i) - off));
+          if (other < strong) continue;
+
+          value = kPixelMax<float>;
+          Set(channel, size, gidx, value);
+          rmod = true;
+        }
+      }
     }
+    __syncthreads();
+
+    if (tidx.x == 0 && tidx.y == 0 && rmod) *gmod = true;
   }
 #endif
 
-  Set(output, size, gidx, value);
+  Set(channel, size, gidx, value);
 }
 
 /// Transform weak pixels into strong ones if they are connected to at least one strong pixel
-__global__ void HysteresisZeroes(float const* const input, float* const output, ulong const rows, ulong const cols) {
+__global__ void HysteresisZeroes(float* const channel, ulong const rows, ulong const cols) {
   // TODO(e.ruiz.2024): ...
   ulong2 const size = make_ulong2(cols, rows);
 
   ulong2 const tidx = make_ulong2(threadIdx.x, threadIdx.y);
   ulong2 const bdim = make_ulong2(blockDim.x, blockDim.y);
   ulong2 const bidx = make_ulong2(blockIdx.x, blockIdx.y);
-  // ulong2 const gdim = make_ulong2(gridDim.x  , gridDim.y  );
+  // ulong2 const gdim = make_ulong2(gridDim.x, gridDim.y);
 
   ulong2 const gidx = make_ulong2(tidx.x + bidx.x * bdim.x, tidx.y + bidx.y * bdim.y);
 
@@ -612,29 +636,32 @@ __global__ void HysteresisZeroes(float const* const input, float* const output, 
 
   if (gidx.x >= size.x || gidx.y >= size.y) return;
 
-  float value = Get(input, size, gidx);
-  Set(output, size, gidx, value > strong ? kPixelMax<float> : kPixelMin<float>);
+  float const value = Get(channel, size, gidx);
+  Set(channel, size, gidx, value > strong ? kPixelMax<float> : kPixelMin<float>);
 }
 
-void Hysteresis(float* input, float* output, ulong const rows, ulong const cols, dim3 const grid, dim3 const block, size_t const shared) {
+void Hysteresis(float* channel, ulong const rows, ulong const cols) {
   // https://www.inf.ufpr.br/vri/alumni/2011-LuisLourenco/wscad2012-lourenco.pdf
-  bool swapped   = false;
   bool* d_repeat = nullptr;
   CUDA_HANDLE(cudaMalloc(&d_repeat, sizeof(bool)));
+
+  dim3 const block(kTileWidth, kTileHeight);
+  dim3 const grid((cols - 1) / block.x + 1, (rows - 1) / block.y + 1);
+#ifdef _SHARED_MEMORY
+  size_t const shared = sizeof(float) * (block.x + 2) * (block.y + 2);
+#else
+  size_t const shared = 0;
+#endif
 
   bool repeat = true;
   while (repeat) {
     repeat = false;
     CUDA_HANDLE(cudaMemcpy(d_repeat, &repeat, sizeof(bool), cudaMemcpyHostToDevice));
-    HysteresisEdgeFollowing<<<grid, block, shared>>>(input, output, rows, cols, d_repeat);
+    HysteresisEdgeFollowing<<<grid, block, shared>>>(channel, rows, cols, d_repeat);
     CUDA_HANDLE(cudaMemcpy(&repeat, d_repeat, sizeof(bool), cudaMemcpyDeviceToHost));
-    std::swap(input, output);
-    swapped = !swapped;
   }
 
-  if (swapped) std::swap(input, output);
-
-  HysteresisZeroes<<<grid, block>>>(output, output, rows, cols);
+  HysteresisZeroes<<<grid, block>>>(channel, rows, cols);
 }
 
 // Host functions...
@@ -869,7 +896,7 @@ void box_filter(uchar4* const dev_in, uchar4* const dev_out, size_t const rows, 
   Convolution<float, false><<<grid, block, shared>>>(dev_b, dev_g, rows, cols, d_filter, fsize);
   FreeFilters(h_filter, d_filter);
 
-  VectorToPolar<<<grid, block>>>(dev_r, dev_g, dev_r, dev_g, rows, cols);
+  VectorToPolar<<<grid, block>>>(dev_r, dev_g, rows, cols);
 
   // 4. Supresión de los no-máximos en la dirección del gradiente.
   NonMaximumSuppression<<<grid, block, shared>>>(dev_r, dev_g, dev_b, rows, cols);
@@ -877,13 +904,13 @@ void box_filter(uchar4* const dev_in, uchar4* const dev_out, size_t const rows, 
   // 5. Umbral doble de valores.
   channel_t maxv = 0;
   Reduce<kMax, channel_t>(dev_b, cols * rows, maxv);
-  DoubleThreshold<<<grid, block>>>(dev_b, dev_b, rows, cols, maxv * kCannyEdgeLow, maxv * kCannyEdgeHigh);
+  DoubleThreshold<<<grid, block>>>(dev_b, rows, cols, maxv * kCannyEdgeLow, maxv * kCannyEdgeHigh);
 
   // 6. Afinar los bordes mediante Hysteresis thresholding
-  Hysteresis(dev_b, dev_r, rows, cols, grid, block, shared);
+  Hysteresis(dev_b, rows, cols);
 
   // Recombining the results.
-  Cast<<<grid, block>>>(dev_r, dev_rf, rows, cols);
+  Cast<<<grid, block>>>(dev_b, dev_rf, rows, cols);
   RecombineChannels<<<grid, block>>>(dev_rf, dev_rf, dev_rf, dev_out, rows, cols);
   CUDA_HANDLE(cudaDeviceSynchronize());
   CUDA_HANDLE(cudaGetLastError());
