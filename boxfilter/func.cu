@@ -73,12 +73,12 @@ template <typename T> __device__ T kPixelMax;  // NOLINT(cppcoreguidelines-avoid
 template <> constexpr __device__ uchar kPixelMax<uchar> = 255;
 template <> constexpr __device__ float kPixelMax<float> = 1;
 
-constexpr __device__ float kPi = 3.141593f;
+constexpr __device__ float kPi = 3.141593F;
 
 // Device functions
 template <typename T> constexpr __device__ T Clamp(T const& val, T const& minv, T const& maxv) { return min(max(val, minv), maxv); }
 
-template <bool C = true> constexpr __device__ float Map(float const val, float const mina, float const maxa, float const minb, float const maxb);
+template <bool C = true> constexpr __device__ float Map(float val, float mina, float maxa, float minb, float maxb);
 template <> constexpr __device__ float Map<true>(float const val, float const mina, float const maxa, float const minb, float const maxb) {
   return Clamp((val - mina) / (maxa - mina), 0.0F, 1.0F) * (maxb - minb) + minb;
 }
@@ -173,9 +173,9 @@ __global__ void Convolution(T const* const input, T* const output, ulong const r
 
 #ifdef _SHARED_MEMORY
   // Load image block into shared memory
-  for (long i = tidx.y; i < static_cast<long>(ssize.y); i += bdim.y) {                                                             // NOLINT(google-runtime-int)
-    for (long j = tidx.x; j < static_cast<long>(ssize.x); j += bdim.x) {                                                           // NOLINT(google-runtime-int)
-      long2 const iidx  = make_long2(static_cast<long>(bidx.x * bdim.x) + j - off, static_cast<long>(bidx.y * bdim.y) + i - off);  // NOLINT(google-runtime-int)
+  for (ulong i = tidx.y; i < ssize.y; i += bdim.y) {
+    for (ulong j = tidx.x; j < ssize.x; j += bdim.x) {
+      long2 const iidx  = make_long2(static_cast<long>(bidx.x * bdim.x + j) - off, static_cast<long>(bidx.y * bdim.y + i) - off);  // NOLINT(google-runtime-int)
       ulong2 const sidx = make_ulong2(j, i);
 
       Set(shared, ssize, sidx, GetSafe(input, size, iidx));
@@ -332,9 +332,9 @@ __global__ void NonMaximumSuppression(float const* const in_m, float const* cons
 
 #ifdef _SHARED_MEMORY
   // Load image block into shared memory
-  for (long i = tidx.y; i < static_cast<long>(ssize.y); i += bdim.y) {                                                             // NOLINT(google-runtime-int)
-    for (long j = tidx.x; j < static_cast<long>(ssize.x); j += bdim.x) {                                                           // NOLINT(google-runtime-int)
-      long2 const iidx  = make_long2(static_cast<long>(bidx.x * bdim.x) + j - off, static_cast<long>(bidx.y * bdim.y) + i - off);  // NOLINT(google-runtime-int)
+  for (ulong i = tidx.y; i < ssize.y; i += bdim.y) {
+    for (ulong j = tidx.x; j < ssize.x; j += bdim.x) {
+      long2 const iidx  = make_long2(static_cast<long>(bidx.x * bdim.x + j) - off, static_cast<long>(bidx.y * bdim.y + i) - off);  // NOLINT(google-runtime-int)
       ulong2 const sidx = make_ulong2(j, i);
 
       Set(sh_m, ssize, sidx, GetSafe(in_m, size, iidx));
@@ -343,21 +343,21 @@ __global__ void NonMaximumSuppression(float const* const in_m, float const* cons
   __syncthreads();
 
   float const mod = Get(sh_m, ssize, make_ulong2(tidx.x + off, tidx.y + off));
-  float a         = 0;
-  float b         = 0;
+  float mod_a     = 0;
+  float mod_b     = 0;
 
-  if (ang <= kPi * 1 / 8 || ang > kPi * 7 / 8) {
-    b = Get(sh_m, ssize, make_ulong2(tidx.x + off + 1, tidx.y + off));
-    a = Get(sh_m, ssize, make_ulong2(tidx.x + off - 1, tidx.y + off));
-  } else if (ang <= kPi * 3 / 8) {
-    b = Get(sh_m, ssize, make_ulong2(tidx.x + off + 1, tidx.y + off + 1));
-    a = Get(sh_m, ssize, make_ulong2(tidx.x + off - 1, tidx.y + off - 1));
-  } else if (ang <= kPi * 5 / 8) {
-    b = Get(sh_m, ssize, make_ulong2(tidx.x + off, tidx.y + off + 1));
-    a = Get(sh_m, ssize, make_ulong2(tidx.x + off, tidx.y + off - 1));
-  } else if (ang <= kPi * 7 / 8) {
-    a = Get(sh_m, ssize, make_ulong2(tidx.x + off - 1, tidx.y + off + 1));
-    b = Get(sh_m, ssize, make_ulong2(tidx.x + off + 1, tidx.y + off - 1));
+  if (ang <= kPi * 1 / 8 || ang > kPi * 7 / 8) {  // NOLINT(*-magic-numbers)
+    mod_b = Get(sh_m, ssize, make_ulong2(tidx.x + off + 1, tidx.y + off));
+    mod_a = Get(sh_m, ssize, make_ulong2(tidx.x + off - 1, tidx.y + off));
+  } else if (ang <= kPi * 3 / 8) {  // NOLINT(*-magic-numbers)
+    mod_b = Get(sh_m, ssize, make_ulong2(tidx.x + off + 1, tidx.y + off + 1));
+    mod_a = Get(sh_m, ssize, make_ulong2(tidx.x + off - 1, tidx.y + off - 1));
+  } else if (ang <= kPi * 5 / 8) {  // NOLINT(*-magic-numbers)
+    mod_b = Get(sh_m, ssize, make_ulong2(tidx.x + off, tidx.y + off + 1));
+    mod_a = Get(sh_m, ssize, make_ulong2(tidx.x + off, tidx.y + off - 1));
+  } else if (ang <= kPi * 7 / 8) {  // NOLINT(*-magic-numbers)
+    mod_a = Get(sh_m, ssize, make_ulong2(tidx.x + off - 1, tidx.y + off + 1));
+    mod_b = Get(sh_m, ssize, make_ulong2(tidx.x + off + 1, tidx.y + off - 1));
   }
 #else
   float const mod = Get(in_m, size, gidx);
@@ -379,7 +379,7 @@ __global__ void NonMaximumSuppression(float const* const in_m, float const* cons
   }
 #endif
 
-  Set(out_m, size, gidx, (mod >= a && mod >= b) ? mod : 0);
+  Set(out_m, size, gidx, (mod >= mod_a && mod >= mod_b) ? mod : 0);
 }
 
 // Host functions...
@@ -593,20 +593,20 @@ void box_filter(uchar4* const dev_in, uchar4* const dev_out, size_t const rows, 
   create_filter(&h_filter, &fsize, kGaussian);
   AllocateFilterAndCopyToGpu(h_filter, fsize, &d_filter);
   Convolution<<<grid, block, shared>>>(dev_r, dev_b, rows, cols, d_filter, fsize);
-  delete[] h_filter;
+  delete[] h_filter;  // NOLINT(cppcoreguidelines-owning-memory)
   CUDA_HANDLE(cudaFree(d_filter));
 
   // 3. Cálculo del gradiente en magnitud y dirección mediante filtros de sobel horizontal y vertical (3 x 3)
   create_filter(&h_filter, &fsize, kSobelHor);
   AllocateFilterAndCopyToGpu(h_filter, fsize, &d_filter);
   Convolution<float, false><<<grid, block, shared>>>(dev_b, dev_r, rows, cols, d_filter, fsize);
-  delete[] h_filter;
+  delete[] h_filter;  // NOLINT(cppcoreguidelines-owning-memory)
   CUDA_HANDLE(cudaFree(d_filter));
 
   create_filter(&h_filter, &fsize, kSobelVer);
   AllocateFilterAndCopyToGpu(h_filter, fsize, &d_filter);
   Convolution<float, false><<<grid, block, shared>>>(dev_b, dev_g, rows, cols, d_filter, fsize);
-  delete[] h_filter;
+  delete[] h_filter;  // NOLINT(cppcoreguidelines-owning-memory)
   CUDA_HANDLE(cudaFree(d_filter));
 
   VectorToPolar<<<grid, block>>>(dev_r, dev_g, dev_r, dev_g, rows, cols);
