@@ -48,7 +48,7 @@ enum FilterId : int8_t {
 
 // Defines a utilizar en caso de realizar esa funcionalidad (con ifdef y ifndef)
 #define _CONSTANT_MEMORY  // NOLINT(bugprone-reserved-identifier, readability-identifier-naming)
-// #define _SHARED_MEMORY    // NOLINT(bugprone-reserved-identifier, readability-identifier-naming)
+#define _SHARED_MEMORY    // NOLINT(bugprone-reserved-identifier, readability-identifier-naming)
 #define _CANNY_EDGE       // NOLINT(bugprone-reserved-identifier, readability-identifier-naming)
 
 // Texture wrap strategy
@@ -73,6 +73,9 @@ template <typename T> __device__ T kPixelMax;  // NOLINT(cppcoreguidelines-avoid
 template <> constexpr __device__ uchar kPixelMax<uchar> = 255;
 template <> constexpr __device__ float kPixelMax<float> = 1;
 
+constexpr __device__ float kPi = 3.141593f;
+
+// Device functions
 template <typename T> constexpr __device__ T Clamp(T const& val, T const& minv, T const& maxv) { return min(max(val, minv), maxv); }
 
 template <bool C = true> constexpr __device__ float Map(float const val, float const mina, float const maxa, float const minb, float const maxb);
@@ -133,10 +136,12 @@ template <typename T> constexpr __device__ T GetSafe(T const* const array, ulong
   }
 }
 
+// Constant memory...
 #ifdef _CONSTANT_MEMORY
 __constant__ float kFilter[kFilterSize * kFilterSize];  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables, readability-identifier-naming)
 #endif
 
+// Kernels...
 template <typename T, bool C = true>
 __global__ void Convolution(T const* const input, T* const output, ulong const rows, ulong const cols, float const* const filter, ulong const fcols) {
   // TODO(e.ruiz.2024): ...
@@ -167,27 +172,11 @@ __global__ void Convolution(T const* const input, T* const output, ulong const r
 #endif
 
 #ifdef _SHARED_MEMORY
-  bool const top    = tidx.y == 0;
-  bool const bottom = tidx.y == bdim.y - 1 || gidx.y == size.y - 1;
-  bool const left   = tidx.x == 0;
-  bool const right  = tidx.x == bdim.x - 1 || gidx.x == size.x - 1;
-
   // Load image block into shared memory
-  for (long i = 0; i < static_cast<long>(fcols); ++i) {    // NOLINT(google-runtime-int)
-    for (long j = 0; j < static_cast<long>(fcols); ++j) {  // NOLINT(google-runtime-int)
-      if (i < off && j == off && !top) continue;
-      if (i > off && j == off && !bottom) continue;
-
-      if (i == off && j < off && !left) continue;
-      if (i == off && j > off && !right) continue;
-
-      if (i < off && j < off && (!top || !left)) continue;
-      if (i > off && j < off && (!bottom || !left)) continue;
-      if (i < off && j > off && (!top || !right)) continue;
-      if (i > off && j > off && (!bottom || !right)) continue;
-
-      long2 const iidx  = make_long2(static_cast<long>(gidx.x) + j - off, static_cast<long>(gidx.y) + i - off);  // NOLINT(google-runtime-int)
-      ulong2 const sidx = make_ulong2(tidx.x + j, tidx.y + i);
+  for (long i = tidx.y; i < static_cast<long>(ssize.y); i += bdim.y) {                                                             // NOLINT(google-runtime-int)
+    for (long j = tidx.x; j < static_cast<long>(ssize.x); j += bdim.x) {                                                           // NOLINT(google-runtime-int)
+      long2 const iidx  = make_long2(static_cast<long>(bidx.x * bdim.x) + j - off, static_cast<long>(bidx.y * bdim.y) + i - off);  // NOLINT(google-runtime-int)
+      ulong2 const sidx = make_ulong2(j, i);
 
       Set(shared, ssize, sidx, GetSafe(input, size, iidx));
     }
@@ -297,7 +286,7 @@ __global__ void Grayscale(uchar const* const in_r, uchar const* const in_g, ucha
 }
 
 /// This kernel takes in three color channels and combines them into a single grayscale channel.
-__global__ void Gradient(float const* const in_h, float const* const in_v, float* const out, ulong rows, ulong cols) {
+__global__ void VectorToPolar(float const* const in_h, float const* const in_v, float* const out_m, float* const out_a, ulong rows, ulong cols) {
   ulong2 const size = make_ulong2(cols, rows);
 
   ulong2 const tidx = make_ulong2(threadIdx.x, threadIdx.y);
@@ -309,13 +298,91 @@ __global__ void Gradient(float const* const in_h, float const* const in_v, float
   if (gidx.x >= cols || gidx.y >= rows) return;
 
   // Alpha should be 255 for no transparency
-  float const hor  = Get(in_h, size, gidx);
-  float const ver  = Get(in_v, size, gidx);
-  float const grad = sqrt(hor * hor + ver * ver);
+  float const hor = Get(in_h, size, gidx);
+  float const ver = Get(in_v, size, gidx);
+  float const mod = sqrt(hor * hor + ver * ver);
+  float const ang = atan2(ver, hor);
 
-  Set(out, size, gidx, grad);
+  Set(out_m, size, gidx, mod);
+  Set(out_a, size, gidx, ang);
 }
 
+/// Perform non-maximum surpression to thin out the edges
+__global__ void NonMaximumSuppression(float const* const in_m, float const* const in_a, float* const out_m, ulong const rows, ulong const cols) {
+  // TODO(e.ruiz.2024): ...
+#ifdef _SHARED_MEMORY
+  extern __shared__ float sh_m[];  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+
+  long const off     = 1L;  // NOLINT(google-runtime-int)
+  ulong2 const ssize = make_ulong2(blockDim.x + 2UL, blockDim.y + 2UL);
+#endif
+
+  ulong2 const size = make_ulong2(cols, rows);
+
+  ulong2 const tidx = make_ulong2(threadIdx.x, threadIdx.y);
+  ulong2 const bdim = make_ulong2(blockDim.x, blockDim.y);
+  ulong2 const bidx = make_ulong2(blockIdx.x, blockIdx.y);
+  // ulong2 const gdim = make_ulong2(gridDim.x  , gridDim.y  );
+
+  ulong2 const gidx = make_ulong2(tidx.x + bidx.x * bdim.x, tidx.y + bidx.y * bdim.y);
+  if (gidx.x >= size.x || gidx.y >= size.y) return;
+
+  float ang = Get(in_a, size, gidx);
+  if (ang < 0) ang += kPi;
+
+#ifdef _SHARED_MEMORY
+  // Load image block into shared memory
+  for (long i = tidx.y; i < static_cast<long>(ssize.y); i += bdim.y) {                                                             // NOLINT(google-runtime-int)
+    for (long j = tidx.x; j < static_cast<long>(ssize.x); j += bdim.x) {                                                           // NOLINT(google-runtime-int)
+      long2 const iidx  = make_long2(static_cast<long>(bidx.x * bdim.x) + j - off, static_cast<long>(bidx.y * bdim.y) + i - off);  // NOLINT(google-runtime-int)
+      ulong2 const sidx = make_ulong2(j, i);
+
+      Set(sh_m, ssize, sidx, GetSafe(in_m, size, iidx));
+    }
+  }
+  __syncthreads();
+
+  float const mod = Get(sh_m, ssize, make_ulong2(tidx.x + off, tidx.y + off));
+  float a         = 0;
+  float b         = 0;
+
+  if (ang <= kPi * 1 / 8 || ang > kPi * 7 / 8) {
+    b = Get(sh_m, ssize, make_ulong2(tidx.x + off + 1, tidx.y + off));
+    a = Get(sh_m, ssize, make_ulong2(tidx.x + off - 1, tidx.y + off));
+  } else if (ang <= kPi * 3 / 8) {
+    b = Get(sh_m, ssize, make_ulong2(tidx.x + off + 1, tidx.y + off + 1));
+    a = Get(sh_m, ssize, make_ulong2(tidx.x + off - 1, tidx.y + off - 1));
+  } else if (ang <= kPi * 5 / 8) {
+    b = Get(sh_m, ssize, make_ulong2(tidx.x + off, tidx.y + off + 1));
+    a = Get(sh_m, ssize, make_ulong2(tidx.x + off, tidx.y + off - 1));
+  } else if (ang <= kPi * 7 / 8) {
+    a = Get(sh_m, ssize, make_ulong2(tidx.x + off - 1, tidx.y + off + 1));
+    b = Get(sh_m, ssize, make_ulong2(tidx.x + off + 1, tidx.y + off - 1));
+  }
+#else
+  float const mod = Get(in_m, size, gidx);
+  float a         = 0;
+  float b         = 0;
+
+  if (ang <= kPi * 1 / 8 || ang > kPi * 7 / 8) {
+    b = GetSafe(in_m, size, make_long2(gidx.x + 1, gidx.y));
+    a = GetSafe(in_m, size, make_long2(gidx.x - 1, gidx.y));
+  } else if (ang <= kPi * 3 / 8) {
+    b = GetSafe(in_m, size, make_long2(gidx.x + 1, gidx.y + 1));
+    a = GetSafe(in_m, size, make_long2(gidx.x - 1, gidx.y - 1));
+  } else if (ang <= kPi * 5 / 8) {
+    b = GetSafe(in_m, size, make_long2(gidx.x, gidx.y + 1));
+    a = GetSafe(in_m, size, make_long2(gidx.x, gidx.y - 1));
+  } else if (ang <= kPi * 7 / 8) {
+    a = GetSafe(in_m, size, make_long2(gidx.x - 1, gidx.y + 1));
+    b = GetSafe(in_m, size, make_long2(gidx.x + 1, gidx.y - 1));
+  }
+#endif
+
+  Set(out_m, size, gidx, (mod >= a && mod >= b) ? mod : 0);
+}
+
+// Host functions...
 void AllocateFilterAndCopyToGpu(float const* h_filter, size_t const fsize, float** d_filter) {
   // TODO(e.ruiz.2024): ...
 #ifdef _CONSTANT_MEMORY
@@ -525,27 +592,30 @@ void box_filter(uchar4* const dev_in, uchar4* const dev_out, size_t const rows, 
   // Crear el filtro en CPU y subirlo a GPU
   create_filter(&h_filter, &fsize, kGaussian);
   AllocateFilterAndCopyToGpu(h_filter, fsize, &d_filter);
-  Convolution<<<grid, block, shared>>>(dev_r, dev_g, rows, cols, d_filter, fsize);
+  Convolution<<<grid, block, shared>>>(dev_r, dev_b, rows, cols, d_filter, fsize);
   delete[] h_filter;
   CUDA_HANDLE(cudaFree(d_filter));
 
   // 3. Cálculo del gradiente en magnitud y dirección mediante filtros de sobel horizontal y vertical (3 x 3)
   create_filter(&h_filter, &fsize, kSobelHor);
   AllocateFilterAndCopyToGpu(h_filter, fsize, &d_filter);
-  Convolution<float, false><<<grid, block, shared>>>(dev_g, dev_b, rows, cols, d_filter, fsize);
+  Convolution<float, false><<<grid, block, shared>>>(dev_b, dev_r, rows, cols, d_filter, fsize);
   delete[] h_filter;
   CUDA_HANDLE(cudaFree(d_filter));
 
   create_filter(&h_filter, &fsize, kSobelVer);
   AllocateFilterAndCopyToGpu(h_filter, fsize, &d_filter);
-  Convolution<float, false><<<grid, block, shared>>>(dev_g, dev_r, rows, cols, d_filter, fsize);
+  Convolution<float, false><<<grid, block, shared>>>(dev_b, dev_g, rows, cols, d_filter, fsize);
   delete[] h_filter;
   CUDA_HANDLE(cudaFree(d_filter));
 
-  Gradient<<<grid, block>>>(dev_b, dev_r, dev_g, rows, cols);
+  VectorToPolar<<<grid, block>>>(dev_r, dev_g, dev_r, dev_g, rows, cols);
+
+  // 4. Supresión de los no-máximos en la dirección del gradiente.
+  NonMaximumSuppression<<<grid, block, shared>>>(dev_r, dev_g, dev_b, rows, cols);
 
   // Recombining the results.
-  Cast<<<grid, block>>>(dev_g, dev_rf, rows, cols);
+  Cast<<<grid, block>>>(dev_b, dev_rf, rows, cols);
   RecombineChannels<<<grid, block>>>(dev_rf, dev_rf, dev_rf, dev_out, rows, cols);
   CUDA_HANDLE(cudaDeviceSynchronize());
   CUDA_HANDLE(cudaGetLastError());
