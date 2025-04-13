@@ -45,6 +45,7 @@ enum FilterId : int8_t {
   kSharpen  = 4,
   kBoxBlur  = 5,
 };
+enum ReductionType : int8_t { kSum = 0, kMin = 1, kMax = 2 };
 
 // Defines a utilizar en caso de realizar esa funcionalidad (con ifdef y ifndef)
 #define _CONSTANT_MEMORY  // NOLINT(bugprone-reserved-identifier, readability-identifier-naming)
@@ -55,23 +56,31 @@ enum FilterId : int8_t {
 #define TEXTURE_WRAP kMirroredRepeat
 #define BORDER_COLOR 0  // NOLINT(cppcoreguidelines-macro-*)
 
-constexpr int kTileWidth  = 32;
-constexpr int kTileHeight = 32;
-// Variable global que debe ser tratadas como si fueran constantes si no es _CANNY_EDGE
+constexpr int kTileWidth  = 16;
+constexpr int kTileHeight = 16;
+constexpr int kBlockSize  = kTileWidth * kTileHeight;
 #ifdef _CANNY_EDGE
 constexpr int kFilterSize = 5;
+
+constexpr float kCannyEdgeLow  = 0.05;
+constexpr float kCannyEdgeHigh = 0.09;
 #else
+// Variable global que debe ser tratadas como si fueran constantes si no es _CANNY_EDGE
 constexpr int kFilterSize = 9;
 #endif
 
 // Device constants
 template <typename T> __device__ T kPixelMin;  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables, readability-identifier-naming)
 template <> constexpr __device__ uchar kPixelMin<uchar> = 0;
-template <> constexpr __device__ float kPixelMin<float> = 0;
+template <> constexpr __device__ float kPixelMin<float> = 0.0F;
+
+template <typename T> __device__ T kPixelWeak;  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables, readability-identifier-naming)
+template <> constexpr __device__ uchar kPixelWeak<uchar> = 127;
+template <> constexpr __device__ float kPixelWeak<float> = 0.5F;
 
 template <typename T> __device__ T kPixelMax;  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables, readability-identifier-naming)
 template <> constexpr __device__ uchar kPixelMax<uchar> = 255;
-template <> constexpr __device__ float kPixelMax<float> = 1;
+template <> constexpr __device__ float kPixelMax<float> = 1.0F;
 
 constexpr __device__ float kPi = 3.141593F;
 
@@ -160,9 +169,8 @@ __global__ void Convolution(T const* const input, T* const output, ulong const r
   // ulong2 const gdim = make_ulong2(gridDim.x  , gridDim.y  );
 
   ulong2 const gidx = make_ulong2(tidx.x + bidx.x * bdim.x, tidx.y + bidx.y * bdim.y);
-  if (gidx.x >= size.x || gidx.y >= size.y) return;
 
-  long const off = static_cast<long>(fcols - 1UL) >> 1;  // NOLINT(google-runtime-int)
+  long const off = static_cast<long>(fcols >> 1UL);  // NOLINT(google-runtime-int)
   float value    = 0.0F;
 
 #ifdef _CONSTANT_MEMORY
@@ -183,15 +191,19 @@ __global__ void Convolution(T const* const input, T* const output, ulong const r
   }
   __syncthreads();
 
+  if (gidx.x >= size.x || gidx.y >= size.y) return;
+
   for (ulong i = 0; i < fcols; ++i) {
     for (ulong j = 0; j < fcols; ++j) {
-      ulong2 const iidx = make_ulong2(tidx.x + j, tidx.y + i);
+      ulong2 const sidx = make_ulong2(tidx.x + j, tidx.y + i);
       ulong2 const fidx = make_ulong2(j, i);
 
-      value += static_cast<float>(Get(shared, ssize, iidx)) * Get(filt, fsiz, fidx);
+      value += static_cast<float>(Get(shared, ssize, sidx)) * Get(filt, fsiz, fidx);
     }
   }
 #else
+  if (gidx.x >= size.x || gidx.y >= size.y) return;
+
   for (long i = 0; i < static_cast<long>(fcols); ++i) {                                                          // NOLINT(google-runtime-int)
     for (long j = 0; j < static_cast<long>(fcols); ++j) {                                                        // NOLINT(google-runtime-int)
       long2 const iidx  = make_long2(static_cast<long>(gidx.x) + j - off, static_cast<long>(gidx.y) + i - off);  // NOLINT(google-runtime-int)
@@ -325,7 +337,6 @@ __global__ void NonMaximumSuppression(float const* const in_m, float const* cons
   // ulong2 const gdim = make_ulong2(gridDim.x  , gridDim.y  );
 
   ulong2 const gidx = make_ulong2(tidx.x + bidx.x * bdim.x, tidx.y + bidx.y * bdim.y);
-  if (gidx.x >= size.x || gidx.y >= size.y) return;
 
   float ang = Get(in_a, size, gidx);
   if (ang < 0) ang += kPi;
@@ -341,6 +352,7 @@ __global__ void NonMaximumSuppression(float const* const in_m, float const* cons
     }
   }
   __syncthreads();
+  if (gidx.x >= size.x || gidx.y >= size.y) return;
 
   float const mod = Get(sh_m, ssize, make_ulong2(tidx.x + off, tidx.y + off));
   float mod_a     = 0;
@@ -360,37 +372,288 @@ __global__ void NonMaximumSuppression(float const* const in_m, float const* cons
     mod_b = Get(sh_m, ssize, make_ulong2(tidx.x + off + 1, tidx.y + off - 1));
   }
 #else
+  if (gidx.x >= size.x || gidx.y >= size.y) return;
+
   float const mod = Get(in_m, size, gidx);
-  float a         = 0;
-  float b         = 0;
+  float mod_a     = 0;
+  float mod_b     = 0;
 
   if (ang <= kPi * 1 / 8 || ang > kPi * 7 / 8) {
-    b = GetSafe(in_m, size, make_long2(gidx.x + 1, gidx.y));
-    a = GetSafe(in_m, size, make_long2(gidx.x - 1, gidx.y));
+    mod_b = GetSafe(in_m, size, make_long2(gidx.x + 1, gidx.y));
+    mod_a = GetSafe(in_m, size, make_long2(gidx.x - 1, gidx.y));
   } else if (ang <= kPi * 3 / 8) {
-    b = GetSafe(in_m, size, make_long2(gidx.x + 1, gidx.y + 1));
-    a = GetSafe(in_m, size, make_long2(gidx.x - 1, gidx.y - 1));
+    mod_b = GetSafe(in_m, size, make_long2(gidx.x + 1, gidx.y + 1));
+    mod_a = GetSafe(in_m, size, make_long2(gidx.x - 1, gidx.y - 1));
   } else if (ang <= kPi * 5 / 8) {
-    b = GetSafe(in_m, size, make_long2(gidx.x, gidx.y + 1));
-    a = GetSafe(in_m, size, make_long2(gidx.x, gidx.y - 1));
+    mod_b = GetSafe(in_m, size, make_long2(gidx.x, gidx.y + 1));
+    mod_a = GetSafe(in_m, size, make_long2(gidx.x, gidx.y - 1));
   } else if (ang <= kPi * 7 / 8) {
-    a = GetSafe(in_m, size, make_long2(gidx.x - 1, gidx.y + 1));
-    b = GetSafe(in_m, size, make_long2(gidx.x + 1, gidx.y - 1));
+    mod_a = GetSafe(in_m, size, make_long2(gidx.x - 1, gidx.y + 1));
+    mod_b = GetSafe(in_m, size, make_long2(gidx.x + 1, gidx.y - 1));
   }
 #endif
 
   Set(out_m, size, gidx, (mod >= mod_a && mod >= mod_b) ? mod : 0);
 }
 
+/// Perform non-maximum surpression to thin out the edges
+__global__ void DoubleThreshold(float const* const input, float* const output, ulong const rows, ulong const cols, float const mint, float const maxt) {
+  // TODO(e.ruiz.2024): ...
+  ulong2 const size = make_ulong2(cols, rows);
+
+  ulong2 const tidx = make_ulong2(threadIdx.x, threadIdx.y);
+  ulong2 const bdim = make_ulong2(blockDim.x, blockDim.y);
+  ulong2 const bidx = make_ulong2(blockIdx.x, blockIdx.y);
+  // ulong2 const gdim = make_ulong2(gridDim.x  , gridDim.y  );
+
+  ulong2 const gidx = make_ulong2(tidx.x + bidx.x * bdim.x, tidx.y + bidx.y * bdim.y);
+  if (gidx.x >= size.x || gidx.y >= size.y) return;
+
+  float const value = Get(input, size, gidx);
+
+  float next = kPixelMin<float>;
+  if (value >= mint) next = kPixelWeak<float>;
+  if (value >= maxt) next = kPixelMax<float>;
+
+  Set(output, size, gidx, next);
+}
+
+// -------------------- Reduction --------------------
+template <ReductionType RT, typename T> __device__ float Reduce(T* const lhs, T const rhs) {
+  switch (RT) {
+    case kMin:
+      return *lhs = min(*lhs, rhs);
+    case kMax:
+      return *lhs = max(*lhs, rhs);
+    default:
+      return *lhs += rhs;
+  }
+}
+
+#ifndef _SHARED_MEMORY
+template <ReductionType RT, typename T> __global__ void Reduce(T const* const input, size_t const size, T* const output) {
+  extern __shared__ T rdata[];  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+
+  size_t const tidx = threadIdx.x;
+  size_t const bidx = blockIdx.x;
+  size_t const bdim = blockDim.x;
+  size_t const gdim = gridDim.x;
+  size_t const gidx = tidx + bidx * bdim;
+
+  // Load block into shared memory
+  if (gidx < size) rdata[tidx] = input[gidx];
+  for (size_t offset = bdim * gdim; gidx + offset < size; offset += bdim * gdim) Reduce<RT>(&rdata[tidx], input[gidx + offset]);
+  __syncthreads();
+
+  // Add elements in block
+  size_t ssize = min(size - bidx * bdim, bdim);
+  while (ssize > 1) {
+    size_t stride = (ssize + 1) >> 1;
+    if (tidx + stride < ssize) Reduce<RT>(&rdata[tidx], rdata[tidx + stride]);
+    ssize = stride;
+    __syncthreads();
+  }
+
+  // Block leader writes back to global memory
+  if (tidx == 0) output[bidx] = rdata[tidx];
+}
+#else
+template <ReductionType RT, typename T> __global__ void Reduce(T* const input, size_t const size, T* const output) {
+  // extern __shared__ T rdata[];  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+
+  size_t const tidx = threadIdx.x;
+  size_t const bidx = blockIdx.x;
+  size_t const bdim = blockDim.x;
+  size_t const gdim = gridDim.x;
+  size_t const gidx = tidx + bidx * bdim;
+
+  // Load block into shared memory
+  for (size_t offset = bdim * gdim; gidx + offset < size; offset += bdim * gdim) Reduce<RT>(&input[gidx], input[gidx + offset]);
+  __syncthreads();
+
+  // Add elements in block
+  size_t ssize = min(size - bidx * bdim, bdim);
+  while (ssize > 1) {
+    size_t stride = (ssize + 1) >> 1;
+    if (tidx + stride < ssize) Reduce<RT>(&input[gidx], input[gidx + stride]);
+    ssize = stride;
+    __syncthreads();
+  }
+
+  // Block leader writes back to global memory
+  if (tidx == 0) output[bidx] = input[gidx];
+}
+#endif
+
+template <ReductionType RT, typename T> void Reduce(T const* const dinput, size_t const size, T& output) {
+  T* idev = nullptr;
+  T* odev = nullptr;
+
+  size_t const isize = size;
+  CUDA_HANDLE(cudaMalloc(&idev, isize * sizeof(T)));
+  CUDA_HANDLE(cudaMemcpy(idev, dinput, isize * sizeof(T), cudaMemcpyDeviceToDevice));
+
+  size_t const osize = (size - 1) / kBlockSize + 1;
+  CUDA_HANDLE(cudaMalloc(&odev, osize * sizeof(T)));
+  CUDA_HANDLE(cudaMemset(odev, 0, osize * sizeof(T)));
+
+  dim3 const block(kBlockSize);
+#ifdef _SHARED_MEMORY
+  size_t const shared = block.x * sizeof(T);
+#else
+  size_t const shared = 0;
+#endif
+  for (size_t next = size; next > 1;) {
+    dim3 const grid((next - 1) / block.x + 1);
+    Reduce<RT><<<grid, block, shared>>>(idev, next, odev);
+    next = grid.x;
+    std::swap(idev, odev);
+  }
+
+  CUDA_HANDLE(cudaMemcpy(&output, idev, sizeof(T), cudaMemcpyDeviceToHost));
+  CUDA_HANDLE(cudaDeviceSynchronize());
+
+  CUDA_HANDLE(cudaFree(idev));
+  CUDA_HANDLE(cudaFree(odev));
+}
+// -------------------- Reduction --------------------
+
+/// Transform weak pixels into strong ones if they are connected to at least one strong pixel
+__global__ void HysteresisEdgeFollowing(float const* const input, float* const output, ulong const rows, ulong const cols, bool* const updated) {
+  // TODO(e.ruiz.2024): ...
+#ifdef _SHARED_MEMORY
+  extern __shared__ float shyst[];  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+
+  ulong2 const ssize = make_ulong2(blockDim.x + 2UL, blockDim.y + 2UL);
+#endif
+
+  ulong2 const size = make_ulong2(cols, rows);
+
+  ulong2 const tidx = make_ulong2(threadIdx.x, threadIdx.y);
+  ulong2 const bdim = make_ulong2(blockDim.x, blockDim.y);
+  ulong2 const bidx = make_ulong2(blockIdx.x, blockIdx.y);
+  // ulong2 const gdim = make_ulong2(gridDim.x  , gridDim.y  );
+
+  ulong2 const gidx = make_ulong2(tidx.x + bidx.x * bdim.x, tidx.y + bidx.y * bdim.y);
+
+  long const off     = 1L;  // NOLINT(google-runtime-int)
+  float const strong = (kPixelMax<float> + kPixelWeak<float>)*0.5F;
+  float const weak   = (kPixelMin<float> + kPixelWeak<float>)*0.5F;
+
+#ifdef _SHARED_MEMORY
+  // Load image block into shared memory
+  for (ulong i = tidx.y; i < ssize.y; i += bdim.y) {
+    for (ulong j = tidx.x; j < ssize.x; j += bdim.x) {
+      long2 const iidx  = make_long2(static_cast<long>(bidx.x * bdim.x + j) - off, static_cast<long>(bidx.y * bdim.y + i) - off);  // NOLINT(google-runtime-int)
+      ulong2 const sidx = make_ulong2(j, i);
+
+      Set(shyst, ssize, sidx, GetSafe(input, size, iidx));
+    }
+  }
+  __syncthreads();
+
+  if (gidx.x >= size.x || gidx.y >= size.y) return;
+
+  float value = Get(shyst, ssize, make_ulong2(tidx.x + off, tidx.y + off));
+  if (value > strong || value < weak) {
+    Set(output, size, gidx, value);
+    return;
+  }
+
+  for (ulong i = 0; i < 3; ++i) {
+    for (ulong j = 0; j < 3; ++j) {
+      if (i == 1 && j == 1) continue;
+
+      float const other = Get(shyst, ssize, make_ulong2(tidx.x + j, tidx.y + i));
+      if (other < strong) continue;
+
+      value    = kPixelMax<float>;
+      *updated = true;
+    }
+  }
+#else
+  if (gidx.x >= size.x || gidx.y >= size.y) return;
+
+  float value = Get(input, size, gidx);
+  if (value > strong || value < weak) {
+    Set(output, size, gidx, value);
+    return;
+  }
+
+  for (ulong i = 0; i < 3; ++i) {
+    for (ulong j = 0; j < 3; ++j) {
+      if (i == 1 && j == 1) continue;
+
+      float const other = GetSafe(input, size, make_long2(static_cast<long>(gidx.x + j) - off, static_cast<long>(gidx.y + i) - off));
+      if (other < strong) continue;
+
+      value    = kPixelMax<float>;
+      *updated = true;
+    }
+  }
+#endif
+
+  Set(output, size, gidx, value);
+}
+
+/// Transform weak pixels into strong ones if they are connected to at least one strong pixel
+__global__ void HysteresisZeroes(float const* const input, float* const output, ulong const rows, ulong const cols) {
+  // TODO(e.ruiz.2024): ...
+  ulong2 const size = make_ulong2(cols, rows);
+
+  ulong2 const tidx = make_ulong2(threadIdx.x, threadIdx.y);
+  ulong2 const bdim = make_ulong2(blockDim.x, blockDim.y);
+  ulong2 const bidx = make_ulong2(blockIdx.x, blockIdx.y);
+  // ulong2 const gdim = make_ulong2(gridDim.x  , gridDim.y  );
+
+  ulong2 const gidx = make_ulong2(tidx.x + bidx.x * bdim.x, tidx.y + bidx.y * bdim.y);
+
+  float const strong = (kPixelMax<float> + kPixelWeak<float>)*0.5F;
+
+  if (gidx.x >= size.x || gidx.y >= size.y) return;
+
+  float value = Get(input, size, gidx);
+  Set(output, size, gidx, value > strong ? kPixelMax<float> : kPixelMin<float>);
+}
+
+void Hysteresis(float* input, float* output, ulong const rows, ulong const cols, dim3 const grid, dim3 const block, size_t const shared) {
+  // https://www.inf.ufpr.br/vri/alumni/2011-LuisLourenco/wscad2012-lourenco.pdf
+  bool swapped   = false;
+  bool* d_repeat = nullptr;
+  CUDA_HANDLE(cudaMalloc(&d_repeat, sizeof(bool)));
+
+  bool repeat = true;
+  while (repeat) {
+    repeat = false;
+    CUDA_HANDLE(cudaMemcpy(d_repeat, &repeat, sizeof(bool), cudaMemcpyHostToDevice));
+    HysteresisEdgeFollowing<<<grid, block, shared>>>(input, output, rows, cols, d_repeat);
+    CUDA_HANDLE(cudaMemcpy(&repeat, d_repeat, sizeof(bool), cudaMemcpyDeviceToHost));
+    std::swap(input, output);
+    swapped = !swapped;
+  }
+
+  if (swapped) std::swap(input, output);
+
+  HysteresisZeroes<<<grid, block>>>(output, output, rows, cols);
+}
+
 // Host functions...
 void AllocateFilterAndCopyToGpu(float const* h_filter, size_t const fsize, float** d_filter) {
   // TODO(e.ruiz.2024): ...
-#ifdef _CONSTANT_MEMORY
-  CUDA_HANDLE(cudaMemcpyToSymbol(kFilter, h_filter, sizeof(float) * fsize * fsize));
-#else
   size_t size = sizeof(float) * fsize * fsize;
+#ifdef _CONSTANT_MEMORY
+  CUDA_HANDLE(cudaMemcpyToSymbol(kFilter, h_filter, size));
+#else
   CUDA_HANDLE(cudaMalloc(d_filter, size));
   CUDA_HANDLE(cudaMemcpy(*d_filter, h_filter, size, cudaMemcpyHostToDevice));
+#endif
+}
+
+void FreeFilters(float const* h_filter, float* d_filter) {
+  // TODO(e.ruiz.2024): ...
+  delete[] h_filter;  // NOLINT(cppcoreguidelines-owning-memory)
+#ifndef _CONSTANT_MEMORY
+  CUDA_HANDLE(cudaFree(d_filter));
 #endif
 }
 
@@ -593,29 +856,34 @@ void box_filter(uchar4* const dev_in, uchar4* const dev_out, size_t const rows, 
   create_filter(&h_filter, &fsize, kGaussian);
   AllocateFilterAndCopyToGpu(h_filter, fsize, &d_filter);
   Convolution<<<grid, block, shared>>>(dev_r, dev_b, rows, cols, d_filter, fsize);
-  delete[] h_filter;  // NOLINT(cppcoreguidelines-owning-memory)
-  CUDA_HANDLE(cudaFree(d_filter));
+  FreeFilters(h_filter, d_filter);
 
   // 3. Cálculo del gradiente en magnitud y dirección mediante filtros de sobel horizontal y vertical (3 x 3)
   create_filter(&h_filter, &fsize, kSobelHor);
   AllocateFilterAndCopyToGpu(h_filter, fsize, &d_filter);
   Convolution<float, false><<<grid, block, shared>>>(dev_b, dev_r, rows, cols, d_filter, fsize);
-  delete[] h_filter;  // NOLINT(cppcoreguidelines-owning-memory)
-  CUDA_HANDLE(cudaFree(d_filter));
+  FreeFilters(h_filter, d_filter);
 
   create_filter(&h_filter, &fsize, kSobelVer);
   AllocateFilterAndCopyToGpu(h_filter, fsize, &d_filter);
   Convolution<float, false><<<grid, block, shared>>>(dev_b, dev_g, rows, cols, d_filter, fsize);
-  delete[] h_filter;  // NOLINT(cppcoreguidelines-owning-memory)
-  CUDA_HANDLE(cudaFree(d_filter));
+  FreeFilters(h_filter, d_filter);
 
   VectorToPolar<<<grid, block>>>(dev_r, dev_g, dev_r, dev_g, rows, cols);
 
   // 4. Supresión de los no-máximos en la dirección del gradiente.
   NonMaximumSuppression<<<grid, block, shared>>>(dev_r, dev_g, dev_b, rows, cols);
 
+  // 5. Umbral doble de valores.
+  channel_t maxv = 0;
+  Reduce<kMax, channel_t>(dev_b, cols * rows, maxv);
+  DoubleThreshold<<<grid, block>>>(dev_b, dev_b, rows, cols, maxv * kCannyEdgeLow, maxv * kCannyEdgeHigh);
+
+  // 6. Afinar los bordes mediante Hysteresis thresholding
+  Hysteresis(dev_b, dev_r, rows, cols, grid, block, shared);
+
   // Recombining the results.
-  Cast<<<grid, block>>>(dev_b, dev_rf, rows, cols);
+  Cast<<<grid, block>>>(dev_r, dev_rf, rows, cols);
   RecombineChannels<<<grid, block>>>(dev_rf, dev_rf, dev_rf, dev_out, rows, cols);
   CUDA_HANDLE(cudaDeviceSynchronize());
   CUDA_HANDLE(cudaGetLastError());
@@ -631,17 +899,12 @@ void box_filter(uchar4* const dev_in, uchar4* const dev_out, size_t const rows, 
   Convolution<<<grid, block, shared>>>(dev_r, dev_rf, rows, cols, d_filter, fsize);
   Convolution<<<grid, block, shared>>>(dev_g, dev_gf, rows, cols, d_filter, fsize);
   Convolution<<<grid, block, shared>>>(dev_b, dev_bf, rows, cols, d_filter, fsize);
+  FreeFilters(h_filter, d_filter);
 
   // Recombining the results.
   RecombineChannels<<<grid, block>>>(dev_rf, dev_gf, dev_bf, dev_out, rows, cols);
   CUDA_HANDLE(cudaDeviceSynchronize());
   CUDA_HANDLE(cudaGetLastError());
-
-#ifndef _CONSTANT_MEMORY
-  CUDA_HANDLE(cudaFree(d_filter));
-#endif
-
-  delete[] h_filter;  // NOLINT(cppcoreguidelines-owning-memory)
 #endif
 
   // Free all the memory that we allocated

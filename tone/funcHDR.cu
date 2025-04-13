@@ -21,7 +21,7 @@ void HandleError(cudaError_t const cuda_status, std::string_view const& command,
 }  // namespace
 
 /// -------------------- Reduction --------------------
-///< Reduction operator
+/// Reduction operator
 enum ReductionType : int8_t { kSum = 0, kMin = 1, kMax = 2 };
 
 template <ReductionType RT, typename T> __device__ float Reduce(T* const lhs, T const rhs) {
