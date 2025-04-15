@@ -519,8 +519,11 @@ template <ReductionType RT, typename T> void Reduce(T const* const dinput, size_
 }
 // -------------------- Reduction --------------------
 
+// -------------------- Hysteresis --------------------
+size_t SharedMemory(size_t const csize, dim3 const block, size_t const fsize);
+
 /// Transform weak pixels into strong ones if they are connected to at least one strong pixel
-__global__ void HysteresisEdgeFollowing(float* const channel, ulong const rows, ulong const cols, bool* const gmod) {  // NOLINT(*-cognitive-complexity)
+__global__ void HysteresisEdgeFollowing(float* const channel, ulong const rows, ulong const cols, bool* const gmod) {
 #ifdef _SHARED_MEMORY
   // TODO(e.ruiz.2024): ...
   extern __shared__ float shyst[];  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
@@ -647,11 +650,7 @@ void Hysteresis(float* channel, ulong const rows, ulong const cols) {
 
   dim3 const block(kTileWidth, kTileHeight);
   dim3 const grid((cols - 1) / block.x + 1, (rows - 1) / block.y + 1);
-#ifdef _SHARED_MEMORY
-  size_t const shared = sizeof(float) * (block.x + 2) * (block.y + 2);
-#else
-  size_t const shared = 0;
-#endif
+  size_t const shared = SharedMemory(sizeof(float), block, 3);
 
   bool repeat = true;
   while (repeat) {
@@ -663,8 +662,17 @@ void Hysteresis(float* channel, ulong const rows, ulong const cols) {
 
   HysteresisZeroes<<<grid, block>>>(channel, rows, cols);
 }
+// -------------------- Hysteresis --------------------
 
 // Host functions...
+size_t SharedMemory(size_t const csize, dim3 const block, size_t const fsize) {
+#ifdef _SHARED_MEMORY
+  return csize * (block.x + fsize - 1) * (block.y + fsize - 1);
+#else
+  return 0;
+#endif
+}
+
 void AllocateFilterAndCopyToGpu(float const* h_filter, size_t const fsize, float** d_filter) {
   // TODO(e.ruiz.2024): ...
   size_t size = sizeof(float) * fsize * fsize;
@@ -752,8 +760,8 @@ void create_filter(float** h_filter, int* fsize, int id_filter) {
       // NOLINTEND(*-magic-numbers)
     } break;
 
-      // TODO(e.ruiz.2024): crear los filtros segun necesidad. filter debe contener el filtro al finalizar esta función
-      // NOTA: cuidado al establecer el tamaño del filtro a utilizar
+    // TODO(e.ruiz.2024): crear los filtros segun necesidad. filter debe contener el filtro al finalizar esta función
+    // NOTA: cuidado al establecer el tamaño del filtro a utilizar
 
     case kSobelHor:  // Filtro sobel 3x3 (bordes)
     {
@@ -831,6 +839,44 @@ void create_filter(float** h_filter, int* fsize, int id_filter) {
       // NOLINTEND(*-magic-numbers)
     } break;
 
+    case kEdgeHor:  // Aristas Horizontales (aristas)
+    {
+      // NOLINTBEGIN(*-magic-numbers)
+      (*h_filter)[0] = -1;
+      (*h_filter)[1] = -1;
+      (*h_filter)[2] = -1;
+
+      (*h_filter)[3] = 2;
+      (*h_filter)[4] = 2;
+      (*h_filter)[5] = 2;
+
+      (*h_filter)[6] = -1;
+      (*h_filter)[7] = -1;
+      (*h_filter)[8] = -1;
+
+      *fsize = 3;
+      // NOLINTEND(*-magic-numbers)
+    } break;
+
+    case kEdgeVer:  // Aristas Verticales (aristas)
+    {
+      // NOLINTBEGIN(*-magic-numbers)
+      (*h_filter)[0] = -1;
+      (*h_filter)[1] = 2;
+      (*h_filter)[2] = -1;
+
+      (*h_filter)[3] = -1;
+      (*h_filter)[4] = 2;
+      (*h_filter)[5] = -1;
+
+      (*h_filter)[6] = -1;
+      (*h_filter)[7] = 2;
+      (*h_filter)[8] = -1;
+
+      *fsize = 3;
+      // NOLINTEND(*-magic-numbers)
+    } break;
+
     default:
       std::cerr << "Filtro no definido" << std::endl;
       exit(1);  // NOLINT(concurrency-mt-unsafe)
@@ -863,12 +909,7 @@ void box_filter(uchar4* const dev_in, uchar4* const dev_out, size_t const rows, 
   // TODO(e.ruiz.2024): Calcular tamaños de bloque
   dim3 const block(kTileWidth, kTileHeight);
   dim3 const grid((cols - 1) / block.x + 1, (rows - 1) / block.y + 1);
-
-#ifdef _SHARED_MEMORY
-  size_t const shared = sizeof(channel_t) * (block.x + kFilterSize - 1) * (block.y + kFilterSize - 1);
-#else
-  size_t const shared = 0;
-#endif
+  size_t shared = 0;  // SharedMemory(sizeof(channel_t), block, kFilterSize);
 
 #ifdef _CANNY_EDGE
   // TODO(e.ruiz.2024): Lanzar kernel para separar imagenes RGBA en diferentes colores
@@ -882,23 +923,27 @@ void box_filter(uchar4* const dev_in, uchar4* const dev_out, size_t const rows, 
   // Crear el filtro en CPU y subirlo a GPU
   create_filter(&h_filter, &fsize, kGaussian);
   AllocateFilterAndCopyToGpu(h_filter, fsize, &d_filter);
+  shared = SharedMemory(sizeof(channel_t), block, fsize);
   Convolution<<<grid, block, shared>>>(dev_r, dev_b, rows, cols, d_filter, fsize);
   FreeFilters(h_filter, d_filter);
 
   // 3. Cálculo del gradiente en magnitud y dirección mediante filtros de sobel horizontal y vertical (3 x 3)
   create_filter(&h_filter, &fsize, kSobelHor);
   AllocateFilterAndCopyToGpu(h_filter, fsize, &d_filter);
+  shared = SharedMemory(sizeof(channel_t), block, fsize);
   Convolution<float, false><<<grid, block, shared>>>(dev_b, dev_r, rows, cols, d_filter, fsize);
   FreeFilters(h_filter, d_filter);
 
   create_filter(&h_filter, &fsize, kSobelVer);
   AllocateFilterAndCopyToGpu(h_filter, fsize, &d_filter);
+  shared = SharedMemory(sizeof(channel_t), block, fsize);
   Convolution<float, false><<<grid, block, shared>>>(dev_b, dev_g, rows, cols, d_filter, fsize);
   FreeFilters(h_filter, d_filter);
 
   VectorToPolar<<<grid, block>>>(dev_r, dev_g, rows, cols);
 
   // 4. Supresión de los no-máximos en la dirección del gradiente.
+  shared = SharedMemory(sizeof(channel_t), block, 3);
   NonMaximumSuppression<<<grid, block, shared>>>(dev_r, dev_g, dev_b, rows, cols);
 
   // 5. Umbral doble de valores.
@@ -921,6 +966,7 @@ void box_filter(uchar4* const dev_in, uchar4* const dev_out, size_t const rows, 
   // Crear el filtro en CPU y subirlo a GPU
   create_filter(&h_filter, &fsize, id_filter);
   AllocateFilterAndCopyToGpu(h_filter, fsize, &d_filter);
+  shared = SharedMemory(sizeof(channel_t), block, fsize);
 
   // TODO(e.ruiz.2024): Ejecutar kernels para convoluciones teniendo uno por canal
   Convolution<<<grid, block, shared>>>(dev_r, dev_rf, rows, cols, d_filter, fsize);
